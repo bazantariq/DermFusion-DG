@@ -25,6 +25,7 @@ import os, sys, glob, json, time, math, random, itertools, argparse, traceback
 import numpy as np, pandas as pd
 from PIL import Image
 from concurrent.futures import ThreadPoolExecutor
+from scipy.stats import wilcoxon as scipy_wilcoxon
 
 T0 = time.time()
 OUT = "/kaggle/working/results"; CACHE = "/kaggle/working/cache"
@@ -412,6 +413,7 @@ class Model(nn.Module):
             return self.head(z), z, None
 
         # dermfusion (default)
+        abl = set(self.cfg.get("abl_off", []))
         z = torch.stack([self.proj[i](f[i]) for i in range(M)], 1)
         dm = delta.unsqueeze(-1)
         if self.cfg["missing"] == "token":
@@ -420,14 +422,24 @@ class Model(nn.Module):
         else:
             z = dm * z
 
-        gam, bet = self.film(z[:, 2]).chunk(2, -1)
-        z = torch.cat([z[:, :2] * (1 + gam.unsqueeze(1)) + bet.unsqueeze(1), z[:, 2:]], 1)
-        z = self.tr(z)
-        g = self.g(z).squeeze(-1)
-        if self.cfg["missing"] == "token":
-            g = g.masked_fill(delta == 0, -1e4)
-        a = torch.softmax(g, 1)
-        zz = self.norm((a.unsqueeze(-1) * z).sum(1))
+        # FiLM conditioning (metadata modulates image tokens)
+        if "film" not in abl:
+            gam, bet = self.film(z[:, 2]).chunk(2, -1)
+            z = torch.cat([z[:, :2] * (1 + gam.unsqueeze(1)) + bet.unsqueeze(1), z[:, 2:]], 1)
+        # Cross-modal transformer
+        if "transformer" not in abl:
+            z = self.tr(z)
+        # Gated attention pooling
+        if "gate" not in abl:
+            g = self.g(z).squeeze(-1)
+            if self.cfg["missing"] == "token":
+                g = g.masked_fill(delta == 0, -1e4)
+            a = torch.softmax(g, 1)
+            zz = self.norm((a.unsqueeze(-1) * z).sum(1))
+        else:
+            # mean pooling fallback when gate is ablated
+            zz = self.norm(z.mean(1))
+            a = None
         return self.head(zz), zz, a
 
 
@@ -539,6 +551,7 @@ def paired(y, pa, pb, n=2000, seed=0):
 # ===================================================================================== 5. train / eval
 
 VARIANTS = {
+    # --- full model and baselines ---
     "dermfusion_dg": dict(fusion="dermfusion", missing="token", mixstyle=True,
                           dg=True, mdrop=0.3, mods=MODS),
     "no_dg":         dict(fusion="dermfusion", missing="token", mixstyle=False,
@@ -551,6 +564,31 @@ VARIANTS = {
                           dg=False, mdrop=0.0, mods=MODS),
     "image_only":    dict(fusion="early", missing="zero", mixstyle=False,
                           dg=False, mdrop=0.0, mods=["derm", "clin"]),
+    # --- ablation variants (remove one DG component at a time from full model) ---
+    "abl_no_mixstyle":    dict(fusion="dermfusion", missing="token", mixstyle=False,
+                               dg=True, mdrop=0.3, mods=MODS,
+                               abl_off=["mixstyle"]),
+    "abl_no_adv":         dict(fusion="dermfusion", missing="token", mixstyle=True,
+                               dg=True, mdrop=0.3, mods=MODS,
+                               abl_off=["adv"]),
+    "abl_no_coral":       dict(fusion="dermfusion", missing="token", mixstyle=True,
+                               dg=True, mdrop=0.3, mods=MODS,
+                               abl_off=["coral"]),
+    "abl_no_supcon":      dict(fusion="dermfusion", missing="token", mixstyle=True,
+                               dg=True, mdrop=0.3, mods=MODS,
+                               abl_off=["supcon"]),
+    "abl_no_film":        dict(fusion="dermfusion", missing="token", mixstyle=True,
+                               dg=True, mdrop=0.3, mods=MODS,
+                               abl_off=["film"]),
+    "abl_no_transformer": dict(fusion="dermfusion", missing="token", mixstyle=True,
+                               dg=True, mdrop=0.3, mods=MODS,
+                               abl_off=["transformer"]),
+    "abl_no_gate":        dict(fusion="dermfusion", missing="token", mixstyle=True,
+                               dg=True, mdrop=0.3, mods=MODS,
+                               abl_off=["gate"]),
+    "abl_no_mdrop":       dict(fusion="dermfusion", missing="token", mixstyle=True,
+                               dg=True, mdrop=0.0, mods=MODS,
+                               abl_off=["mdrop"]),
 }
 
 def loader(df, meta, doms, train, bs, n_samples=None):
@@ -618,15 +656,19 @@ def train_eval(name, cfg, tr, va, te, doms, seed, tag,
             b = {k: v.to(DEV, non_blocking=True) for k, v in b.items()}
             d = mdrop(b["delta"], cfg["mdrop"])
             eta = 2 / (1 + math.exp(-10 * step / steps)) - 1
+            abl = set(cfg.get("abl_off", []))
             with torch.autocast("cuda", enabled=DEV == "cuda"):
                 lg, z, _ = model(b, d, b["dom"])
                 L = F.cross_entropy(lg.float(), b["y"], weight=wc)
                 if cfg["dg"] and z is not None:
-                    L = (L
-                         + 0.1 * F.cross_entropy(
-                             model.dhead(GRL.apply(z, eta)).float(), b["dom"])
-                         + 1.0 * coral(z, b["dom"])
-                         + 0.1 * supcon(model.chead(z), b["y"]))
+                    L_adv = (0.1 * F.cross_entropy(
+                        model.dhead(GRL.apply(z, eta)).float(), b["dom"])
+                        if "adv" not in abl else 0.0)
+                    L_coral = (1.0 * coral(z, b["dom"])
+                        if "coral" not in abl else 0.0)
+                    L_supcon = (0.1 * supcon(model.chead(z), b["y"])
+                        if "supcon" not in abl else 0.0)
+                    L = L + L_adv + L_coral + L_supcon
             opt.zero_grad(set_to_none=True)
             scaler.scale(L).backward()
             scaler.unscale_(opt)
@@ -699,11 +741,31 @@ def train_eval(name, cfg, tr, va, te, doms, seed, tag,
 
 # ===================================================================================== 6. experiment plan
 
+def verify_no_leakage(train, val, test, label=""):
+    """Assert zero patient/group overlap between train/val/test sets."""
+    tr_g, va_g, te_g = set(train.group), set(val.group), set(test.group)
+    overlap_tr_te = tr_g & te_g
+    overlap_va_te = va_g & te_g
+    overlap_tr_va = tr_g & va_g
+    assert not overlap_tr_te, f"{label} LEAKAGE: {len(overlap_tr_te)} groups in train∩test"
+    assert not overlap_va_te, f"{label} LEAKAGE: {len(overlap_va_te)} groups in val∩test"
+    assert not overlap_tr_va, f"{label} LEAKAGE: {len(overlap_tr_va)} groups in train∩val"
+    # Also verify no image-path overlap
+    if "derm" in train.columns:
+        tr_imgs = set(train.derm[train.derm != ""].values)
+        te_imgs = set(test.derm[test.derm != ""].values)
+        va_imgs = set(val.derm[val.derm != ""].values)
+        assert not (tr_imgs & te_imgs), f"{label} IMAGE LEAKAGE: derm images in train∩test"
+        assert not (va_imgs & te_imgs), f"{label} IMAGE LEAKAGE: derm images in val∩test"
+    log(f"  leakage check PASSED {label}: train={len(train)} val={len(val)} test={len(test)}")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--smoke", action="store_true")
     ap.add_argument("--budget_h", type=float, default=11.0)
     ap.add_argument("--seeds", type=int, nargs="+", default=[0, 1])
+    ap.add_argument("--n_folds", type=int, default=5)
     a, _ = ap.parse_known_args()
 
     log("device", DEV,
@@ -742,30 +804,41 @@ def main():
         df = df.groupby("domain", group_keys=False).apply(
             lambda g: g.sample(min(len(g), 120), random_state=0)).reset_index(drop=True)
 
-    # P1: stratified grouped split -> test fold 0; validation = separate groups from the rest
-    sgk = StratifiedGroupKFold(5, shuffle=True, random_state=0)
-    tr_i, te_i = next(sgk.split(df, df.label, df.group))
-    pool, test = df.iloc[tr_i].reset_index(drop=True), df.iloc[te_i].reset_index(drop=True)
-    sg2 = StratifiedGroupKFold(9, shuffle=True, random_state=1)
-    a_i, v_i = next(sg2.split(pool, pool.label, pool.group))
-    train, val = pool.iloc[a_i].reset_index(drop=True), pool.iloc[v_i].reset_index(drop=True)
-    assert (not (set(train.group) & set(test.group))
-            and not (set(val.group) & set(test.group))
-            and not (set(train.group) & set(val.group))), "group leakage"
-    log("P1 sizes train/val/test", len(train), len(val), len(test))
+    # ========================================================================
+    # P1: 5-fold stratified patient-grouped cross-validation
+    # ========================================================================
+    K = a.n_folds
+    sgk = StratifiedGroupKFold(K, shuffle=True, random_state=0)
+    folds = list(sgk.split(df, df.label, df.group))
+    log(f"P1: {K}-fold stratified patient-grouped CV")
+
+    # Baselines + ablation variants for P1
+    P1_baselines = ["dermfusion_dg", "no_dg", "impute_zero",
+                     "early_fusion", "late_fusion", "image_only"]
+    P1_ablations = ["abl_no_mixstyle", "abl_no_adv", "abl_no_coral",
+                     "abl_no_supcon", "abl_no_film", "abl_no_transformer",
+                     "abl_no_gate", "abl_no_mdrop"]
 
     E = dict(epochs=2, per_epoch=256) if a.smoke else {}
     plan = []
-    for s in a.seeds:
-        for v in ["dermfusion_dg", "no_dg", "impute_zero", "early_fusion", "late_fusion", "image_only"]:
-            plan.append(("P1", v, s, None))
+
+    # P1: each fold × each variant × each seed
+    for fold_idx in range(K):
+        for s in a.seeds:
+            for v in P1_baselines + P1_ablations:
+                plan.append(("P1", v, s, None, fold_idx))
+
+    # P2: leave-one-dataset-out (uses full data, single split per held-out domain)
     for h in doms:
         for v in ["dermfusion_dg", "no_dg", "impute_zero"]:
-            plan.append(("P2", v, 0, h))
+            plan.append(("P2", v, 0, h, None))
 
     summary = json.load(open(OUT + "/summary.json")) if os.path.exists(OUT + "/summary.json") else {}
-    for prot, v, s, h in plan:
-        tag = f"{prot}_{v}_s{s}" + (f"_{h}" if h else "")
+    for prot, v, s, h, fold_idx in plan:
+        if prot == "P1":
+            tag = f"P1_f{fold_idx}_{v}_s{s}"
+        else:
+            tag = f"{prot}_{v}_s{s}" + (f"_{h}" if h else "")
         if tag in summary:
             continue
         if (time.time() - T0) / 3600 > a.budget_h:
@@ -773,19 +846,28 @@ def main():
             break
         try:
             if prot == "P1":
-                tr, va, te = train, val, test
+                pool_i, te_i = folds[fold_idx]
+                pool = df.iloc[pool_i].reset_index(drop=True)
+                te = df.iloc[te_i].reset_index(drop=True)
+                # Split pool into train / val (patient-grouped)
+                sg2 = StratifiedGroupKFold(max(4, K - 1), shuffle=True, random_state=s + 1)
+                a_i, v_i = next(sg2.split(pool, pool.label, pool.group))
+                tr = pool.iloc[a_i].reset_index(drop=True)
+                va = pool.iloc[v_i].reset_index(drop=True)
+                verify_no_leakage(tr, va, te, label=f"P1-fold{fold_idx}-s{s}")
             else:
                 src = df[df.domain != h].reset_index(drop=True)
                 te = df[df.domain == h].reset_index(drop=True)
                 i_, j_ = next(StratifiedGroupKFold(9, shuffle=True,
                               random_state=1).split(src, src.label, src.group))
-                tr, va = src.iloc[i_], src.iloc[j_]
-                assert not (set(tr.group) & set(te.group))
+                tr, va = src.iloc[i_].reset_index(drop=True), src.iloc[j_].reset_index(drop=True)
+                verify_no_leakage(tr, va, te, label=f"P2-{h}")
             d_used = [d for d in doms if d in set(tr.domain)]
+            # Only run stress test on the full model in fold 0
+            do_stress = (prot == "P1" and v == "dermfusion_dg" and fold_idx == 0)
+            do_mc = (10 if v in ("dermfusion_dg", "no_dg") and prot == "P1" and fold_idx == 0 else 0)
             r = train_eval(v, VARIANTS[v], tr, va, te, d_used, s, tag,
-                           stress=(prot == "P1"),
-                           mc=(10 if v in ("dermfusion_dg", "no_dg") and prot == "P1" else 0),
-                           **E)
+                           stress=do_stress, mc=do_mc, **E)
             summary[tag] = {
                 k: r[k] for k in ("variant", "seed", "best_val_f1", "best_epoch",
                                    "n_train", "n_val", "n_test")
@@ -794,29 +876,78 @@ def main():
                          if k not in ("reliability", "confusion")}
             }
             summary[tag]["heldout"] = h
+            summary[tag]["fold"] = fold_idx
             json.dump(summary, open(OUT + "/summary.json", "w"), indent=1)
             log("DONE", tag, "test macro F1 = %.4f" % r["test"]["macro_f1"])
         except Exception as e:
             log("FAILED", tag, repr(e))
             log(traceback.format_exc()[-1500:])
 
-    # paired bootstrap: full model vs each baseline on identical P1 test cases
-    # (seed-averaged probabilities)
+    # ========================================================================
+    # Statistical tests
+    # ========================================================================
     try:
-        def avgp(v):
-            ps = [np.load(f).astype(np.float32)
-                  for f in sorted(glob.glob(f"{OUT}/runs/P1_{v}_s*_probs.npy"))]
-            return np.mean(ps, 0) if ps else None
+        stats = {}
 
-        y = np.load(sorted(glob.glob(f"{OUT}/runs/P1_dermfusion_dg_s*_y.npy"))[0]).astype(int)
-        pf = avgp("dermfusion_dg")
-        stats = {"full_ci": boot_ci(y, pf)}
-        for v in ["no_dg", "impute_zero", "early_fusion", "late_fusion", "image_only"]:
-            pb = avgp(v)
-            if pb is not None and len(pb) == len(y):
-                stats[v] = paired(y, pf, pb)
+        # 1) Collect per-fold macro F1 for Wilcoxon signed-rank test
+        fold_scores = {}
+        for v in P1_baselines + P1_ablations:
+            scores = []
+            for fi in range(K):
+                tag = f"P1_f{fi}_{v}_s{a.seeds[0]}"
+                if tag in summary and "test" in summary[tag]:
+                    scores.append(summary[tag]["test"]["macro_f1"])
+            if scores:
+                fold_scores[v] = scores
+
+        # Wilcoxon signed-rank: full model vs each other variant
+        if "dermfusion_dg" in fold_scores and len(fold_scores["dermfusion_dg"]) >= K:
+            full_scores = fold_scores["dermfusion_dg"]
+            stats["fold_scores"] = fold_scores
+            stats["wilcoxon"] = {}
+            for v, vs in fold_scores.items():
+                if v == "dermfusion_dg":
+                    continue
+                if len(vs) == len(full_scores) and len(vs) >= 5:
+                    try:
+                        stat, p = scipy_wilcoxon(full_scores, vs, alternative="greater")
+                        stats["wilcoxon"][v] = dict(
+                            statistic=float(stat), p_value=float(p),
+                            full_mean=float(np.mean(full_scores)),
+                            other_mean=float(np.mean(vs)),
+                            diff_mean=float(np.mean(np.array(full_scores) - np.array(vs))))
+                    except Exception as e:
+                        stats["wilcoxon"][v] = dict(error=repr(e))
+
+        # 2) Bootstrap CI on fold-0 test predictions (backward compatible)
+        y_files = sorted(glob.glob(f"{OUT}/runs/P1_f0_dermfusion_dg_s*_y.npy"))
+        if y_files:
+            y = np.load(y_files[0]).astype(int)
+            def avgp(v):
+                ps = [np.load(f).astype(np.float32)
+                      for f in sorted(glob.glob(f"{OUT}/runs/P1_f0_{v}_s*_probs.npy"))]
+                return np.mean(ps, 0) if ps else None
+            pf = avgp("dermfusion_dg")
+            if pf is not None:
+                stats["bootstrap_ci"] = boot_ci(y, pf)
+                stats["paired_bootstrap"] = {}
+                for v in P1_baselines[1:]:
+                    pb = avgp(v)
+                    if pb is not None and len(pb) == len(y):
+                        stats["paired_bootstrap"][v] = paired(y, pf, pb)
+
+        # 3) CV summary: mean ± std across folds for each variant
+        cv_summary = {}
+        for v, scores in fold_scores.items():
+            cv_summary[v] = dict(
+                mean=float(np.mean(scores)),
+                std=float(np.std(scores, ddof=1 if len(scores) > 1 else 0)),
+                per_fold=scores,
+                n_folds=len(scores))
+        stats["cv_summary"] = cv_summary
+
         json.dump(stats, open(OUT + "/stats.json", "w"), indent=1)
-        log("stats", json.dumps(stats))
+        log("stats", json.dumps(stats, default=str)[:2000])
     except Exception as e:
         log("stats failed", repr(e))
 
