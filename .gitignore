@@ -1,0 +1,45 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.egg-info/
+dist/
+build/
+.eggs/
+
+# Jupyter
+.ipynb_checkpoints/
+
+# Environment
+.env
+.venv
+venv/
+ENV/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Data (too large for git)
+data/
+*.h5
+*.hdf5
+*.tar.gz
+*.zip
+
+# Model checkpoints (too large)
+checkpoints/
+*.pth
+*.pt
+*.ckpt
+
+# Logs
+wandb/
+lightning_logs/

@@ -1,0 +1,6 @@
+Dataset,Type,Macro F1,95% CI,ROC-AUC,n
+P1 Internal Test,Internal,0.5899,"[0.5774, 0.6233]",0.9287,5466
+BCN20000,Held-out (LODO),0.3928,—,0.8558,12413
+HAM10000,Held-out (LODO),0.5033,—,0.9177,10015
+ISIC-other,Held-out (LODO),0.6161,—,0.8092,2903
+PAD-UFES-20,Held-out (LODO),0.1316,—,0.6207,2298

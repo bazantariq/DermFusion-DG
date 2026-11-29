@@ -1,0 +1,22 @@
+{
+  "rows": 27629,
+  "removed_near_duplicates": 0,
+  "by_domain_class": {
+    "BCN20000": {"AKIEC": 737, "BCC": 2809, "BKL": 1138, "DF": 124, "MEL": 2857, "NV": 4206, "SCC": 431, "VASC": 111},
+    "HAM10000": {"AKIEC": 130, "BCC": 514, "BKL": 1099, "DF": 115, "MEL": 1113, "NV": 6705, "SCC": 197, "VASC": 142},
+    "ISIC-other": {"AKIEC": 0, "BCC": 0, "BKL": 387, "DF": 0, "MEL": 552, "NV": 1964, "SCC": 0, "VASC": 0},
+    "PAD-UFES-20": {"AKIEC": 730, "BCC": 845, "BKL": 235, "DF": 0, "MEL": 52, "NV": 244, "SCC": 192, "VASC": 0}
+  },
+  "modality": {
+    "BCN20000": {"D": 1, "C": 0},
+    "HAM10000": {"D": 1, "C": 0},
+    "ISIC-other": {"D": 1, "C": 0},
+    "PAD-UFES-20": {"D": 0, "C": 1}
+  },
+  "groups": {
+    "BCN20000": 3576,
+    "HAM10000": 7470,
+    "ISIC-other": 2885,
+    "PAD-UFES-20": 1373
+  }
+}
